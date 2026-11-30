@@ -1,5 +1,7 @@
 # conversation-export
 
+![conversation-export incremental archive pipeline](./assets/readme-hero.png)
+
 `conversation-export` is a skill and standalone Python script for Google Antigravity, Claude Code, and OpenAI Codex CLI. It reads local JSONL session logs directly from disk and writes or updates a Markdown archive under `./docs.local/transcripts/` without loading the conversation into the model context.
 
 ## What it exports
