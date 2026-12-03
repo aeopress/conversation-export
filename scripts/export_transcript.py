@@ -17,16 +17,26 @@ Supports:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime
+import hashlib
 import json
 import os
 import re
 import subprocess
 import sys
 import tempfile
+import threading
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows fallback
+    fcntl = None  # type: ignore[assignment]
 
 # Patterns redacted from shell commands and tool output snippets
 REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -865,37 +875,71 @@ def render_session_block(rec: SessionRecord, *, include_actions: bool = True) ->
     return "\n".join(lines)
 
 
+@contextlib.contextmanager
+def _file_lock(target_path: Path) -> Iterator[None]:
+    """Acquire an advisory exclusive lock for `target_path` using a stable lock file.
+
+    Stores the lock file in the system temp directory keyed by the resolved target
+    path hash so atomic `replace()` on `target_path` never invalidates the lock
+    inode and no `.lock` files clutter `./docs.local/transcripts/`.
+    """
+    if fcntl is None:
+        yield
+        return
+
+    resolved = str(target_path.resolve())
+    digest = hashlib.sha256(resolved.encode("utf-8")).hexdigest()[:16]
+    lock_path = Path(tempfile.gettempdir()) / f"conversation-export-{digest}.lock"
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
 def upsert_markdown(output_path: Path, rec: SessionRecord, *, include_actions: bool = True) -> str:
     """Create, update in-place, or append a session block atomically.
+
+    Uses an advisory file lock so concurrent agents writing to the same shared
+    `--output` file cannot overwrite each other's updates.
 
     Returns status string: 'created' | 'updated' | 'appended' | 'unchanged'.
     """
     output_path.parent.mkdir(parents=True, exist_ok=True)
     block = render_session_block(rec, include_actions=include_actions)
 
-    if not output_path.exists():
-        doc = "# Conversation Archive\n\n" + block + "\n"
-        _atomic_write(output_path, doc)
-        return "created"
+    with _file_lock(output_path):
+        if not output_path.exists():
+            doc = "# Conversation Archive\n\n" + block + "\n"
+            _atomic_write(output_path, doc)
+            return "created"
 
-    existing = output_path.read_text(encoding="utf-8", errors="replace")
-    for m in SESSION_MARKER_RE.finditer(existing):
-        if m.group(1) == rec.session_id:
-            old_block = m.group(0)
-            if old_block == block:
-                return "unchanged"
-            updated = existing[: m.start()] + block + existing[m.end() :]
-            _atomic_write(output_path, updated)
-            return "updated"
+        existing = output_path.read_text(encoding="utf-8", errors="replace")
+        for m in SESSION_MARKER_RE.finditer(existing):
+            if m.group(1) == rec.session_id:
+                old_block = m.group(0)
+                if old_block == block:
+                    return "unchanged"
+                updated = existing[: m.start()] + block + existing[m.end() :]
+                _atomic_write(output_path, updated)
+                return "updated"
 
-    _atomic_write(output_path, existing.rstrip() + "\n\n" + block + "\n")
-    return "appended"
+        _atomic_write(output_path, existing.rstrip() + "\n\n" + block + "\n")
+        return "appended"
 
 
 def _atomic_write(path: Path, content: str) -> None:
-    tmp_path = path.with_suffix(path.suffix + f".tmp.{os.getpid()}")
-    tmp_path.write_text(content, encoding="utf-8")
-    tmp_path.replace(path)
+    tmp_path = path.with_suffix(path.suffix + f".tmp.{os.getpid()}.{threading.get_ident()}")
+    try:
+        tmp_path.write_text(content, encoding="utf-8")
+        tmp_path.replace(path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def check_gitignore(repo_dir: Path, target_rel: str = "docs.local/", *, ensure: bool = False) -> tuple[bool, str]:
@@ -1334,6 +1378,36 @@ def run_selftest() -> int:
 
         ok_gi, _ = check_gitignore(repo)
         assert ok_gi is True
+
+        # 4. Concurrent writes from multiple agents into the same shared topic file
+        shared_md = repo / "docs.local" / "transcripts" / "concurrent.md"
+        concurrent_recs = [
+            SessionRecord(
+                platform=("antigravity", "claude", "codex")[i % 3],
+                session_id=f"concurrent-session-{i:02d}",
+                source_path=root / f"concurrent-{i:02d}.jsonl",
+                started_at=f"2026-12-03T01:0{i}:00+08:00",
+                updated_at=f"2026-12-03T01:0{i}:30+08:00",
+                turns=[
+                    Turn(
+                        index=1,
+                        cursor=f"turn:{i}",
+                        timestamp=f"2026-12-03T01:0{i}:00+08:00",
+                        user_text=f"Concurrent task {i}",
+                        assistant_messages=[(f"2026-12-03T01:0{i}:30+08:00", f"Result {i}")],
+                    )
+                ],
+                last_cursor=f"turn:{i}",
+            )
+            for i in range(8)
+        ]
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            statuses = list(pool.map(lambda r: upsert_markdown(shared_md, r), concurrent_recs))
+        assert all(s in ("created", "appended") for s in statuses)
+        shared_text = shared_md.read_text(encoding="utf-8")
+        for i in range(8):
+            assert f"concurrent-session-{i:02d}" in shared_text
+            assert f"Concurrent task {i}" in shared_text
 
     print("export_transcript.py selftest: OK")
     return 0
